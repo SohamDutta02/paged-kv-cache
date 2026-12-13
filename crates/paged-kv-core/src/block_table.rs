@@ -1,21 +1,22 @@
+//! A sequence's mapping from logical blocks to physical ones, with lazy
+//! copy-on-write.
+
 use crate::allocator::BlockAllocator;
 use crate::config::CacheConfig;
 use crate::error::{CacheError, Result};
 use crate::types::{BlockId, PhysicalSlot};
 
-
+/// One sequence's blocks in logical order. Forking shares every block;
+/// appending copies a shared tail block before writing to it.
 #[derive(Debug, Clone)]
 pub struct BlockTable {
-    /// Physical block for each logical block index, in order.
     blocks: Vec<BlockId>,
-    /// Tokens written so far. Determines which slot the next `append` lands
-    /// in, and how many of `blocks`' trailing slots are actually live vs.
-    /// merely reserved.
     num_tokens: usize,
     block_size: usize,
 }
 
-
+/// A block copy the caller must perform on the device before the write that
+/// caused it: the copy-on-write of a shared tail block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CowCopy {
     pub src: BlockId,
@@ -23,8 +24,7 @@ pub struct CowCopy {
 }
 
 impl BlockTable {
-    /// An empty table for a brand-new sequence. Allocates nothing yet — the
-    /// first block is taken lazily on the first [`append`](Self::append).
+    /// Allocates nothing until the first [`append`](Self::append).
     pub fn new(block_size: usize) -> Self {
         Self {
             blocks: Vec::new(),
@@ -33,10 +33,19 @@ impl BlockTable {
         }
     }
 
-    /// Build a table for a config's block size — convenience for call sites
-    /// that already have a [`CacheConfig`] in hand.
+    /// An empty table with the pool's block size.
     pub fn for_config(config: &CacheConfig) -> Self {
         Self::new(config.block_size)
+    }
+
+    /// A table over full blocks the caller already holds a reference to, such
+    /// as a cached prefix.
+    pub fn from_blocks(blocks: Vec<BlockId>, block_size: usize) -> Self {
+        Self {
+            num_tokens: blocks.len() * block_size,
+            blocks,
+            block_size,
+        }
     }
 
     #[inline]
@@ -54,38 +63,27 @@ impl BlockTable {
         self.block_size
     }
 
-    /// Physical blocks backing this sequence, in logical order. What you hand
-    /// to `paged_attention` as the block table for one sequence.
+    /// Physical blocks in logical order: the block table `paged_attention` reads.
     #[inline]
     pub fn physical_blocks(&self) -> &[BlockId] {
         &self.blocks
     }
 
-    /// Whether a tail block already exists and has room for one more token.
-    ///
-    /// `false` on an empty table: there's no tail block to have room *in*, so
-    /// `append` must fall through to allocating the first one. The naive
-    /// `num_tokens % block_size != 0` check gets this wrong at `num_tokens ==
-    /// 0`, since `0 % n == 0` reads as "block is exactly full" instead of
-    /// "no block exists yet" — hence the explicit `!blocks.is_empty()` guard.
+    /// The emptiness check matters: at zero tokens `num_tokens % block_size`
+    /// is 0, which would otherwise read as "tail exactly full".
     #[inline]
     fn last_block_has_room(&self) -> bool {
         !self.blocks.is_empty() && self.num_tokens % self.block_size != 0
     }
 
-    /// Resolve a logical token position to its physical address, without
-    /// requiring the position to already be written — used by `append` before
-    /// the token count advances.
+    /// Unlike [`resolve`](Self::resolve), works before the position is written.
     fn slot_for_position(&self, position: usize) -> PhysicalSlot {
         let logical_block = position / self.block_size;
         let slot = position % self.block_size;
         PhysicalSlot::new(self.blocks[logical_block], slot)
     }
 
-    /// Where logical token `position` lives physically.
-    ///
-    /// Returns an error if `position` has not been written yet — this
-    /// resolves *live* addresses, the ones `paged_attention` would read.
+    /// Errors if `position` has not been written yet.
     pub fn resolve(&self, position: usize) -> Result<PhysicalSlot> {
         if position >= self.num_tokens {
             return Err(CacheError::SlotOutOfRange {
@@ -96,25 +94,30 @@ impl BlockTable {
         Ok(self.slot_for_position(position))
     }
 
-  
-    pub fn append(&mut self, allocator: &mut BlockAllocator) -> Result<(PhysicalSlot, Option<CowCopy>)> {
+    /// Reserves the slot for one more token. Allocates a block when the tail is
+    /// full, and copies the tail first if another table shares it.
+    pub fn append(
+        &mut self,
+        allocator: &mut BlockAllocator,
+    ) -> Result<(PhysicalSlot, Option<CowCopy>)> {
         let mut cow = None;
 
         if self.last_block_has_room() {
-            // Tail block exists and has a free slot. But it might be shared —
-            // e.g. this table was just forked and hasn't written anything of
-            // its own yet. Force it private before handing out the slot.
-            let tail = *self.blocks.last().expect(
-                "last_block_has_room() implies a tail block exists once num_tokens > 0",
-            );
+            // A tail with room may still be shared after a fork: copy it first.
+            let tail = *self
+                .blocks
+                .last()
+                .expect("last_block_has_room() implies a tail block exists once num_tokens > 0");
             if allocator.is_shared(tail)? {
                 let fresh = allocator.allocate()?;
                 allocator.decref(tail)?;
                 *self.blocks.last_mut().unwrap() = fresh;
-                cow = Some(CowCopy { src: tail, dst: fresh });
+                cow = Some(CowCopy {
+                    src: tail,
+                    dst: fresh,
+                });
             }
         } else {
-            // Tail is full (or this is the very first token): grow the table.
             let fresh = allocator.allocate()?;
             self.blocks.push(fresh);
         }
@@ -124,62 +127,58 @@ impl BlockTable {
         Ok((slot, cow))
     }
 
-    /// Append `n` tokens' worth of prompt in one call, returning every slot in
-    /// order along with any CoW copies triggered along the way.
-    ///
-    /// This exists because prefill writes many tokens at once, and the
-    /// natural call site (a loop over `append`) is easy to get wrong under
-    /// partial failure — this method is all-or-nothing, matching
-    /// [`BlockAllocator::allocate_many`]'s contract.
+    /// Free blocks that appending `n` tokens would take: one per new block,
+    /// plus one if the tail is shared and still has room (a full shared tail is
+    /// never written again, so it needs no copy).
+    pub fn blocks_needed(&self, allocator: &BlockAllocator, n: usize) -> Result<usize> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let (room_in_tail, needs_cow) = if self.last_block_has_room() {
+            let tail = *self
+                .blocks
+                .last()
+                .expect("last_block_has_room() implies a tail block exists");
+            (
+                self.block_size - self.num_tokens % self.block_size,
+                allocator.is_shared(tail)?,
+            )
+        } else {
+            (0, false)
+        };
+        let new_blocks = n.saturating_sub(room_in_tail).div_ceil(self.block_size);
+        Ok(new_blocks + usize::from(needs_cow))
+    }
+
+    /// All or nothing: on error the table and allocator are unchanged.
     pub fn append_many(
         &mut self,
         allocator: &mut BlockAllocator,
         n: usize,
     ) -> Result<(Vec<PhysicalSlot>, Vec<CowCopy>)> {
-        // Snapshot state to roll back to on failure, so a prompt that doesn't
-        // fully fit doesn't leave the table half-grown.
-        let saved_blocks = self.blocks.clone();
-        let saved_tokens = self.num_tokens;
+        // Checked up front because unwinding a copy-on-write append would have
+        // to re-take the dropped reference and release the copy.
+        let needed = self.blocks_needed(allocator, n)?;
+        let available = allocator.num_free();
+        if needed > available {
+            return Err(CacheError::OutOfBlocks {
+                requested: needed,
+                available,
+            });
+        }
 
         let mut slots = Vec::with_capacity(n);
         let mut copies = Vec::new();
-
         for _ in 0..n {
-            match self.append(allocator) {
-                Ok((slot, cow)) => {
-                    slots.push(slot);
-                    if let Some(c) = cow {
-                        copies.push(c);
-                    }
-                }
-                Err(e) => {
-                    // Unwind: release anything this call allocated beyond
-                    // what existed before, restore the saved table.
-                    let new_blocks = &self.blocks[self.blocks.len().min(saved_blocks.len())..];
-                    // Only truly *new* blocks (not CoW replacements already
-                    // accounted for by their own decref) need releasing here.
-                    // CoW replacements already decref'd their source; the
-                    // fresh block they allocated is what we must give back.
-                    for &b in new_blocks {
-                        let _ = allocator.decref(b);
-                    }
-                    self.blocks = saved_blocks;
-                    self.num_tokens = saved_tokens;
-                    return Err(e);
-                }
-            }
+            let (slot, cow) = self.append(allocator)?;
+            slots.push(slot);
+            copies.extend(cow);
         }
-
         Ok((slots, copies))
     }
 
-    /// Fork this table for a new owner (a beam search branch, or a request
-    /// sharing another's prefix cache).
-    ///
-    /// Incref's every physical block so the child shares them with the
-    /// parent — no bytes are copied. Divergence is deferred until one side
-    /// actually writes, at which point [`append`](Self::append) does the
-    /// real copy for exactly the one block that changed.
+    /// Shares every block with the child by reference; nothing is copied until
+    /// one side writes to a shared block.
     pub fn fork(&self, allocator: &mut BlockAllocator) -> Result<Self> {
         for &block in &self.blocks {
             allocator.incref(block)?;
@@ -191,17 +190,55 @@ impl BlockTable {
         })
     }
 
-    /// Release every block this table holds. Must be called explicitly rather
-    /// than left to `Drop`, since releasing needs the shared allocator and
-    /// `Drop` cannot take arguments — forgetting to call this leaks blocks
-    /// rather than corrupting anything, but it does leak.
+    /// Must be called explicitly: `Drop` can't reach the allocator, so a
+    /// dropped table leaks its blocks. Releases the tail first, so with prefix
+    /// caching a sequence's later blocks are evicted before its prefix.
     pub fn free(mut self, allocator: &mut BlockAllocator) -> Result<()> {
-        for block in self.blocks.drain(..) {
+        for block in self.blocks.drain(..).rev() {
             allocator.decref(block)?;
         }
         self.num_tokens = 0;
         Ok(())
     }
+}
+
+/// For tests: every block's refcount equals its number of references across
+/// `tables`, which must be every live table using `allocator`.
+pub fn check_ownership<'a>(
+    allocator: &BlockAllocator,
+    tables: impl IntoIterator<Item = &'a BlockTable>,
+) -> std::result::Result<(), String> {
+    allocator.check_invariants()?;
+
+    let mut owners = vec![0u32; allocator.num_blocks()];
+    for (t, table) in tables.into_iter().enumerate() {
+        let expected = table.num_tokens.div_ceil(table.block_size);
+        if table.blocks.len() != expected {
+            return Err(format!(
+                "table #{t} holds {} blocks for {} tokens (block size {}), expected {expected}",
+                table.blocks.len(),
+                table.num_tokens,
+                table.block_size
+            ));
+        }
+        for &b in &table.blocks {
+            let slot = owners
+                .get_mut(b.index())
+                .ok_or_else(|| format!("table #{t} references out-of-range block {b}"))?;
+            *slot += 1;
+        }
+    }
+
+    for (i, &count) in owners.iter().enumerate() {
+        let id = BlockId(i as u32);
+        let rc = allocator.ref_count(id).map_err(|e| e.to_string())?;
+        if rc != count {
+            return Err(format!(
+                "block {id} has refcount {rc} but {count} table reference(s)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -328,7 +365,11 @@ mod tests {
         // The three original blocks remain shared (refcount 2) and identical
         // between parent and child.
         for (i, &b) in original_blocks.iter().enumerate() {
-            assert_eq!(a.ref_count(b).unwrap(), 2, "block {i} should still be shared");
+            assert_eq!(
+                a.ref_count(b).unwrap(),
+                2,
+                "block {i} should still be shared"
+            );
             assert_eq!(child.physical_blocks()[i], b);
         }
 
@@ -384,8 +425,6 @@ mod tests {
 
     #[test]
     fn three_way_fork_shares_correctly_and_last_writer_pays_the_copy() {
-        // Beam search with width 3: one parent forks into three beams that
-        // all initially share everything, then each writes independently.
         let (mut a, mut t) = setup(16, 4);
         for _ in 0..4 {
             t.append(&mut a).unwrap(); // exactly one full block
@@ -403,11 +442,160 @@ mod tests {
         let (_, cow_b) = beam_b.append(&mut a).unwrap();
         assert!(cow_a.is_none());
         assert!(cow_b.is_none());
-        assert_eq!(a.ref_count(original).unwrap(), 3, "block 0 still shared 3 ways");
+        assert_eq!(
+            a.ref_count(original).unwrap(),
+            3,
+            "block 0 still shared 3 ways"
+        );
 
         t.free(&mut a).unwrap();
         beam_a.free(&mut a).unwrap();
         beam_b.free(&mut a).unwrap();
         assert_eq!(a.num_free(), 16);
+    }
+
+    #[test]
+    fn append_many_on_a_fork_rolls_back_without_touching_shared_blocks() {
+        // Regression: rollback after a CoW append used to drop the shared
+        // tail's reference and leak the copy.
+        let (mut a, mut parent) = setup(3, 4);
+        parent.append_many(&mut a, 2).unwrap(); // one block, half full
+        let tail = parent.physical_blocks()[0];
+        let mut child = parent.fork(&mut a).unwrap();
+
+        // CoW (1 block) + 2 more tokens fill it, then 9 more need 3 blocks:
+        // 4 needed, 2 free.
+        let err = child.append_many(&mut a, 11).unwrap_err();
+        assert_eq!(
+            err,
+            CacheError::OutOfBlocks {
+                requested: 4,
+                available: 2
+            }
+        );
+
+        assert_eq!(child.physical_blocks(), &[tail]);
+        assert_eq!(child.num_tokens(), 2);
+        assert_eq!(a.ref_count(tail).unwrap(), 2);
+        assert_eq!(a.num_free(), 2);
+        check_ownership(&a, [&parent, &child]).unwrap();
+
+        child.free(&mut a).unwrap();
+        parent.free(&mut a).unwrap();
+        assert_eq!(a.num_free(), 3);
+    }
+
+    #[test]
+    fn append_many_on_a_fork_copies_the_tail_once() {
+        let (mut a, mut parent) = setup(8, 4);
+        parent.append_many(&mut a, 6).unwrap(); // block 0 full, block 1 half
+        let shared_tail = parent.physical_blocks()[1];
+        let mut child = parent.fork(&mut a).unwrap();
+
+        let (slots, copies) = child.append_many(&mut a, 5).unwrap();
+        assert_eq!(slots.len(), 5);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].src, shared_tail);
+        assert_eq!(child.num_tokens(), 11);
+        assert_eq!(child.num_blocks(), 3);
+        // Block 0 is still shared; the tail now belongs to the parent alone.
+        assert_eq!(a.ref_count(parent.physical_blocks()[0]).unwrap(), 2);
+        assert_eq!(a.ref_count(shared_tail).unwrap(), 1);
+        check_ownership(&a, [&parent, &child]).unwrap();
+    }
+
+    #[test]
+    fn blocks_needed_counts_growth_and_copy_on_write() {
+        let (mut a, mut t) = setup(8, 4);
+        assert_eq!(t.blocks_needed(&a, 0).unwrap(), 0);
+        assert_eq!(t.blocks_needed(&a, 1).unwrap(), 1);
+        assert_eq!(t.blocks_needed(&a, 5).unwrap(), 2);
+
+        t.append_many(&mut a, 3).unwrap(); // one free slot in the tail
+        assert_eq!(t.blocks_needed(&a, 1).unwrap(), 0);
+        assert_eq!(t.blocks_needed(&a, 2).unwrap(), 1);
+
+        let child = t.fork(&mut a).unwrap(); // tail now shared
+        assert_eq!(t.blocks_needed(&a, 1).unwrap(), 1, "CoW needs a block");
+        assert_eq!(child.blocks_needed(&a, 2).unwrap(), 2);
+    }
+
+    #[test]
+    fn randomized_fork_append_free_keeps_ownership_consistent() {
+        // Small pool so appends fail often; deterministic so failures reproduce.
+        let mut a = BlockAllocator::new(12);
+        let mut tables: Vec<BlockTable> = Vec::new();
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % bound
+        };
+
+        for step in 0..5_000 {
+            let op = next(6);
+            if op == 0 || tables.is_empty() {
+                tables.push(BlockTable::new(4));
+                continue;
+            }
+            let i = next(tables.len());
+            match op {
+                1 => {
+                    let child = tables[i].fork(&mut a).unwrap();
+                    tables.push(child);
+                }
+                2 => {
+                    let _ = tables[i].append(&mut a);
+                }
+                3 => {
+                    let before = (tables[i].physical_blocks().to_vec(), tables[i].num_tokens());
+                    let n = next(12);
+                    if tables[i].append_many(&mut a, n).is_err() {
+                        let after = (tables[i].physical_blocks().to_vec(), tables[i].num_tokens());
+                        assert_eq!(
+                            before, after,
+                            "step {step}: failed append_many changed the table"
+                        );
+                    }
+                }
+                _ => tables.swap_remove(i).free(&mut a).unwrap(),
+            }
+            check_ownership(&a, &tables).unwrap_or_else(|e| panic!("step {step}: {e}"));
+        }
+
+        for t in tables {
+            t.free(&mut a).unwrap();
+        }
+        assert_eq!(a.num_free(), 12);
+    }
+
+    #[test]
+    fn from_blocks_starts_after_the_given_full_blocks() {
+        let mut a = BlockAllocator::new(4);
+        let held = a.allocate_many(2).unwrap();
+        let mut t = BlockTable::from_blocks(held.clone(), 2);
+        assert_eq!(t.num_tokens(), 4);
+        let (slot, cow) = t.append(&mut a).unwrap();
+        assert!(cow.is_none());
+        assert!(!held.contains(&slot.block), "a full tail grows a new block");
+        check_ownership(&a, [&t]).unwrap();
+    }
+
+    #[test]
+    fn free_releases_the_tail_first_so_it_is_evicted_first() {
+        use crate::prefix_cache::PrefixEntry;
+
+        let mut a = BlockAllocator::with_prefix_caching(4);
+        let mut t = BlockTable::new(2);
+        t.append_many(&mut a, 4).unwrap();
+        let (head, tail) = (t.physical_blocks()[0], t.physical_blocks()[1]);
+        let entry = a.cache_block(head, PrefixEntry::ROOT, &[1, 2]).unwrap();
+        a.cache_block(tail, entry, &[3, 4]).unwrap();
+        t.free(&mut a).unwrap();
+
+        a.allocate_many(2).unwrap();
+        assert_eq!(a.allocate().unwrap(), tail);
+        assert_eq!(a.match_prefix(&[1, 2, 3, 4], 2).blocks, [head]);
     }
 }

@@ -12,6 +12,24 @@ Naive KV cache implementations pre-allocate a contiguous buffer sized for each s
 
 PagedAttention (vLLM, 2023) borrows the fix operating systems have used for virtual memory since the 1960s: don't reserve a contiguous slab up front. Split the cache into small fixed-size physical blocks, and give each sequence a *logical* block table mapping its token positions onto whichever physical blocks it currently owns. A sequence only consumes blocks for tokens it has actually generated. Two sequences that share a prefix (a system prompt, or a beam-search fork) can point at the same physical blocks instead of duplicating them, and only pay for a copy the moment one of them diverges.
 
+[![CI](https://github.com/SohamDutta02/paged-kv-cache/actions/workflows/ci.yml/badge.svg)](https://github.com/SohamDutta02/paged-kv-cache/actions/workflows/ci.yml)
+[![GPU check: open in Colab](https://img.shields.io/badge/GPU_check-open_in_Colab-F9AB00?logo=googlecolab)](https://colab.research.google.com/github/SohamDutta02/paged-kv-cache/blob/main/notebooks/gpu_check.ipynb)
+[![Qwen2.5 check: open in Colab](https://img.shields.io/badge/Qwen2.5_check-open_in_Colab-F9AB00?logo=googlecolab)](https://colab.research.google.com/github/SohamDutta02/paged-kv-cache/blob/main/notebooks/qwen_check.ipynb)
+
+A vLLM PagedAttention-inspired KV cache memory manager, built from scratch in Rust: block allocator, block table, copy-on-write for beam search, prefix caching, paged attention, a continuous-batching scheduler, and a CUDA backend. It runs a real model, Qwen2.5-0.5B, with every layer's K/V in its blocks, and generates the same tokens as candle's reference implementation and as Hugging Face `transformers` on PyTorch. It is usable from Python (`import paged_kv`) and served over an OpenAI-compatible HTTP API with Prometheus metrics. The workspace has six crates, with a CPU reference backend that serves as a numerical oracle, plus a React and TypeScript dashboard that runs the real scheduler live.
+
+**Live demo:** [paged-kv-cache.onrender.com](https://paged-kv-cache.onrender.com). Each visitor gets their own session: pause and step the scheduler, add requests with or without a shared system prompt, fork sequences, switch prefix caching off to compare, and trace a sequence's block table through the pool. If the instance has been idle, the first load may take a moment.
+
+**Evaluating this project?** The [15-minute guide](docs/evaluating.md) shows what to look at, what to run, and what is and isn't verified. The [API docs](https://sohamdutta.dev/paged-kv-cache/) are rebuilt on every merge.
+
+---
+
+## The problem
+
+Naive KV cache implementations pre-allocate a contiguous buffer sized for each sequence's *maximum* possible length. Most of that buffer sits empty for most of a sequence's life. This was the single biggest source of wasted GPU memory in early LLM serving stacks, and it's why batch sizes stayed small even on large GPUs.
+
+PagedAttention (vLLM, 2023) borrows the fix operating systems have used for virtual memory since the 1960s: don't reserve a contiguous slab up front. Split the cache into small fixed-size physical blocks, and give each sequence a *logical* block table mapping its token positions onto whichever physical blocks it currently owns. A sequence only consumes blocks for tokens it has actually generated. Two sequences that share a prefix (a system prompt, or a beam-search fork) can point at the same physical blocks instead of duplicating them, and only pay for a copy the moment one of them diverges.
+
 ```
  seq A block table          physical pool                seq B block table
  (parent)                   (refcounted)                 (forked from A)
@@ -29,12 +47,100 @@ This project implements that idea from first principles, in Rust, with a CUDA ke
 
 ## Architecture
 
+
+This project implements that idea from first principles, in Rust, with a CUDA kernel layer wired in behind a device-agnostic trait.
+
+## Paged vs. contiguous buffers
+
+`cargo run --release -p paged-kv-core --example contiguous_baseline` sends one request stream through four allocators sharing an 8,192-token pool. Three give each sequence a contiguous buffer, placed first-fit so external fragmentation counts; the fourth is the paged scheduler. Prompts are 32–512 tokens. Every request may generate up to 512 tokens, but most stop well short, as real traffic does at end-of-sequence. The batch is capped at 64 and the queue kept 8 deep, for 5,000 steps.
+
+| Allocator | Mean batch | Requests finished | Reserved memory holding tokens | Prompt tokens prefilled per request |
+|---|---|---|---|---|
+| Contiguous, reserving the model's maximum length (2,048) | 4.0 | 113 | 21% | 281 |
+| Contiguous, reserving prompt + max new tokens | 8.5 | 236 | 53% | 273 |
+| Contiguous, reserving the exact final length (an oracle) | 12.0 | 317 | 73% | 272 |
+| Paged, 16-token blocks | 18.5 | 509 | 98% | 444 |
+
+Paging runs 4.6× the batch of maximum-length reservation, and 1.5× that of an oracle that knows every output length in advance, because a sequence wastes at most part of its last block and free blocks never fragment. Under maximum-length reservation only 21% of reserved memory holds tokens, in line with the 20–38% the vLLM paper measured in earlier serving systems.
+
+The cost is preemption. Paging admits a request without knowing how far it will grow, so when the pool runs out the newest sequence is evicted and its tokens are recomputed later: 293 preemptions here, and 63% more prefill per finished request. The simulator charges every step the same, so that recompute doesn't reduce requests finished; on a GPU it would cost prefill time. Swapping preempted blocks to CPU memory instead of recomputing them is the standard fix, and it is next on the roadmap.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    requests(["Requests"]) --> engine
+
+    subgraph model["paged-kv-model"]
+        direction LR
+        engine["Engine<br/>batching, greedy sampling, stop tokens"]
+        qwen["PagedQwen2<br/>Qwen2 layers in candle"]
+        engine -- "forward(batch)" --> qwen
+    end
+
+    subgraph core["paged-kv-core: no dependencies"]
+        direction LR
+        sched["Scheduler<br/>FIFO admission, decode headroom,<br/>newest-first preemption"]
+        tables["BlockTable per sequence<br/>logical to physical, copy-on-write"]
+        alloc["BlockAllocator<br/>refcounted blocks"]
+        prefix["Prefix cache<br/>exact-match index + LRU"]
+        sched --> tables --> alloc <--> prefix
+    end
+
+    subgraph backends["K/V storage: the KvBackend trait"]
+        direction LR
+        cpu["CpuBackend<br/>host memory, the reference"]
+        gpu["CudaBackend<br/>from paged-kv-cuda:<br/>NVRTC kernels, paged_attention"]
+    end
+
+    subgraph demo["Live demo"]
+        direction LR
+        web["Dashboard<br/>React + TypeScript"] <-- "snapshots, commands" --> server["paged-kv-server<br/>a simulation per WebSocket"]
+    end
+
+    engine -- "step()" --> sched
+    qwen -- "write K/V, paged_attention" --> backends
+    server --> sched
+```
+
+One step of the engine, from scheduling to sampling:
+
+```mermaid
+sequenceDiagram
+    participant E as Engine
+    participant S as Scheduler
+    participant A as BlockAllocator
+    participant B as KvBackend
+    participant M as PagedQwen2
+
+    E->>S: step()
+    S->>A: admit in FIFO order: reuse cached prefix blocks, allocate the rest
+    S->>A: one slot per running sequence, copying a shared tail block first
+    Note over S,A: Out of blocks? Preempt the newest sequence, to be recomputed later.
+    S-->>E: admitted (and how much came from cache), slots, copies, preempted
+    E->>B: copy_blocks(copy-on-write pairs)
+    E->>M: forward(the new tokens of every running sequence)
+    loop every layer
+        M->>B: write_kv_batch(K and V at their slots)
+        M->>B: paged_attention(queries, block tables)
+        B-->>M: attention output
+    end
+    M-->>E: logits for each sequence's last token
+    Note over E: sample greedily, append the token
+    E->>S: finish_sequence(id) at the token limit or a stop token
+```
+
+The crates and their main files:
+
 ```
 crates/
 ├── paged-kv-core/          device-agnostic memory management (zero dependencies)
 │   ├── types.rs            BlockId / SeqId / PhysicalSlot newtypes
 │   ├── config.rs           pool geometry, stride math, memory accounting
 │   ├── allocator.rs        BlockAllocator: refcounted free-list pool
+│   ├── allocator.rs        BlockAllocator: refcounted free-list pool, prefix cache
+│   ├── prefix_cache.rs     PrefixIndex: exact-match index of cached prompt blocks
+│   ├── lru.rs              O(1) LRU of cached blocks with no owner
 │   ├── block_table.rs      BlockTable: logical→physical resolution, CoW fork
 │   ├── scheduler.rs        Scheduler: admission, batching, preemption, fork
 │   ├── backend.rs          KvBackend trait: the CPU/CUDA seam
@@ -93,31 +199,24 @@ docker run -p 8080:8080 paged-kv-demo
 
 # CUDA backend: requires an NVIDIA GPU + driver
 cargo test -p paged-kv-cuda --features cuda
+# no GPU? open notebooks/gpu_check.ipynb in Colab with a T4 runtime
 ```
 
-The server binds to `$PORT` if set (as on Render), otherwise 8080. `STATIC_DIR` overrides where the dashboard is served from; the Docker image sets it.
+The server binds to `$PORT` if set (as on Render), otherwise 8080. `STATIC_DIR` overrides where the built dashboard is served from; the Docker image sets it. `GET /api/health` returns `ok`.
 
-### Demo HTTP API
+### How the dashboard works
 
-The demo runs the real `Scheduler` over a 64-block pool (8 tokens per block, max batch of 6), stepping every 400 ms. A background loop injects a random request every 3 ticks and forks a random running sequence every 5 ticks, so you can watch admission, CoW, and preemption happen without doing anything.
+Each WebSocket connection to `/api/ws` gets its own simulation: the real `Scheduler` over a 64-block pool (8 tokens per block, batch of 6, queue of 24), stepping every 400 ms. A traffic generator adds a request every 3 ticks, three in four of them starting with one of three shared system prompts (40, 56 and 24 tokens), and forks a running sequence every 5. You can turn it off and drive the scheduler yourself. Prefix caching is on by default; in the block pool, a dashed outline marks a cached block with no owner, free to be evicted but still reusable, and a dot marks a prompt block in the cache.
 
-| Endpoint | Description |
-|---|---|
-| `GET /state` | Current tick, pool utilization, per-block refcounts, running sequences with their block tables, and the last 200 events (`admitted`, `cow`, `preempted`, `finished`). |
-| `POST /requests` | Submit a request. Body: `{"prompt_len": 32, "max_new_tokens": 16}`. Returns `{"id": ...}`, or `400` with an error if the scheduler rejects it. |
+The server pushes a snapshot every tick. The browser sends commands (`add_request`, `fork`, `pause`, `resume`, `step`, `reset`, `set_traffic`, `set_prefix_caching`), each with an id that the server echoes in its acknowledgement, along with a reason when it rejects one. The message types live in `crates/paged-kv-server/src/protocol.rs`; `cargo test` regenerates their TypeScript in `web/src/api/generated/`, and CI fails if the committed copies are stale.
 
-```bash
-curl -X POST localhost:8080/requests \
-  -H 'content-type: application/json' \
-  -d '{"prompt_len": 32, "max_new_tokens": 16}'
-```
+Sessions are capped at 100; past that, new connections are closed with code 1013 and asked to retry. A session also closes after 30 minutes without input.
 
 ## Roadmap
 
-- Verify the CUDA backend against `CpuBackend` on real hardware
-- Implement `paged_attention` as a fourth kernel
-- Wire a real small model (candle) through the paged cache for genuine generation
-- Throughput/memory benchmarks vs. a naive per-sequence buffer baseline
+- Swap preempted blocks to CPU memory instead of recomputing them
+- A faster attention kernel: tiled, online softmax, half precision
+- Run the whole model on the GPU, then measure throughput against a contiguous cache
 
 ## License
 

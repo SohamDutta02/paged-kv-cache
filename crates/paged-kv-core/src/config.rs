@@ -1,17 +1,17 @@
+//! Pool geometry and memory accounting.
 
+/// Pool geometry: how many blocks, tokens per block, and the shape of one
+/// token's K/V across all layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheConfig {
-    /// Total physical blocks in the pool.
     pub num_blocks: usize,
     /// Tokens per block.
     pub block_size: usize,
-    /// KV heads (post-GQA — for Llama-3 8B this is 8, not 32).
+    /// KV heads after grouped-query attention, not query heads.
     pub num_kv_heads: usize,
-    /// Dimension per head.
     pub head_dim: usize,
-    /// Transformer layers. Each layer keeps its own K and V planes.
     pub num_layers: usize,
-    /// Bytes per element (4 for f32, 2 for f16/bf16, 1 for fp8).
+    /// Bytes per element: 4 for f32, 2 for f16/bf16, 1 for fp8.
     pub dtype_bytes: usize,
 }
 
@@ -28,7 +28,7 @@ impl CacheConfig {
         }
     }
 
-    /// Small config for unit tests, where big allocations only slow things down.
+    /// A small geometry for tests.
     pub fn tiny(num_blocks: usize) -> Self {
         Self {
             num_blocks,
@@ -58,30 +58,29 @@ impl CacheConfig {
         self.num_blocks * self.block_elems()
     }
 
-    /// Total elements held by the pool, counting K and V and every layer.
+    /// Counts K and V across every layer.
     #[inline]
     pub fn total_elems(&self) -> usize {
         2 * self.num_layers * self.layer_elems()
     }
 
-    /// Total bytes the pool occupies on device.
     #[inline]
     pub fn total_bytes(&self) -> usize {
         self.total_elems() * self.dtype_bytes
     }
 
+    /// K and V for one token across every layer.
     #[inline]
     pub fn bytes_per_token(&self) -> usize {
         2 * self.num_layers * self.entry_elems() * self.dtype_bytes
     }
 
-    /// How many blocks a sequence of `num_tokens` tokens needs.
     #[inline]
     pub fn blocks_for_tokens(&self, num_tokens: usize) -> usize {
         num_tokens.div_ceil(self.block_size)
     }
 
-    /// Split a logical token position into (logical block index, slot).
+    /// Splits a token position into (logical block index, slot).
     #[inline]
     pub fn split_position(&self, position: usize) -> (usize, usize) {
         (position / self.block_size, position % self.block_size)
@@ -120,8 +119,7 @@ mod tests {
     #[test]
     fn total_bytes_is_consistent_with_per_block_math() {
         let cfg = CacheConfig::llama_3_2_1b(1000);
-        let per_block_all_layers =
-            2 * cfg.num_layers * cfg.block_elems() * cfg.dtype_bytes;
+        let per_block_all_layers = 2 * cfg.num_layers * cfg.block_elems() * cfg.dtype_bytes;
         assert_eq!(cfg.total_bytes(), per_block_all_layers * cfg.num_blocks);
         // A block holds 16 tokens, so it should equal 16 * bytes_per_token.
         assert_eq!(per_block_all_layers, 16 * cfg.bytes_per_token());
