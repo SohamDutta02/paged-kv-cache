@@ -4,9 +4,11 @@
 [![GPU check: open in Colab](https://img.shields.io/badge/GPU_check-open_in_Colab-F9AB00?logo=googlecolab)](https://colab.research.google.com/github/SohamDutta02/paged-kv-cache/blob/main/notebooks/gpu_check.ipynb)
 [![Qwen2.5 check: open in Colab](https://img.shields.io/badge/Qwen2.5_check-open_in_Colab-F9AB00?logo=googlecolab)](https://colab.research.google.com/github/SohamDutta02/paged-kv-cache/blob/main/notebooks/qwen_check.ipynb)
 
-A vLLM PagedAttention-inspired KV cache memory manager, built from scratch in Rust: block allocator, block table, copy-on-write for beam search, prefix caching, paged attention, a continuous-batching scheduler, and a CUDA backend. It runs a real model, Qwen2.5-0.5B, with every layer's K/V in its blocks, and generates the same tokens as candle's reference implementation. The workspace has four crates, with a CPU reference backend that serves as a numerical oracle, plus a React and TypeScript dashboard that runs the real scheduler live.
+A vLLM PagedAttention-inspired KV cache memory manager, built from scratch in Rust: block allocator, block table, copy-on-write for beam search, prefix caching, paged attention, a continuous-batching scheduler, and a CUDA backend. It runs a real model, Qwen2.5-0.5B, with every layer's K/V in its blocks, and generates the same tokens as candle's reference implementation and as Hugging Face `transformers` on PyTorch. It is usable from Python (`import paged_kv`) and served over an OpenAI-compatible HTTP API with Prometheus metrics. The workspace has six crates, with a CPU reference backend that serves as a numerical oracle, plus a React and TypeScript dashboard that runs the real scheduler live.
 
 **Live demo:** [paged-kv-cache.onrender.com](https://paged-kv-cache.onrender.com). Each visitor gets their own session: pause and step the scheduler, add requests with or without a shared system prompt, fork sequences, switch prefix caching off to compare, and trace a sequence's block table through the pool. If the instance has been idle, the first load may take a moment.
+
+**Evaluating this project?** The [15-minute guide](docs/evaluating.md) shows what to look at, what to run, and what is and isn't verified. The [API docs](https://sohamdutta.dev/paged-kv-cache/) are rebuilt on every merge.
 
 ---
 
@@ -48,6 +50,71 @@ The cost is preemption. Paging admits a request without knowing how far it will 
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    requests(["Requests"]) --> engine
+
+    subgraph model["paged-kv-model"]
+        direction LR
+        engine["Engine<br/>batching, greedy sampling, stop tokens"]
+        qwen["PagedQwen2<br/>Qwen2 layers in candle"]
+        engine -- "forward(batch)" --> qwen
+    end
+
+    subgraph core["paged-kv-core: no dependencies"]
+        direction LR
+        sched["Scheduler<br/>FIFO admission, decode headroom,<br/>newest-first preemption"]
+        tables["BlockTable per sequence<br/>logical to physical, copy-on-write"]
+        alloc["BlockAllocator<br/>refcounted blocks"]
+        prefix["Prefix cache<br/>exact-match index + LRU"]
+        sched --> tables --> alloc <--> prefix
+    end
+
+    subgraph backends["K/V storage: the KvBackend trait"]
+        direction LR
+        cpu["CpuBackend<br/>host memory, the reference"]
+        gpu["CudaBackend<br/>from paged-kv-cuda:<br/>NVRTC kernels, paged_attention"]
+    end
+
+    subgraph demo["Live demo"]
+        direction LR
+        web["Dashboard<br/>React + TypeScript"] <-- "snapshots, commands" --> server["paged-kv-server<br/>a simulation per WebSocket"]
+    end
+
+    engine -- "step()" --> sched
+    qwen -- "write K/V, paged_attention" --> backends
+    server --> sched
+```
+
+One step of the engine, from scheduling to sampling:
+
+```mermaid
+sequenceDiagram
+    participant E as Engine
+    participant S as Scheduler
+    participant A as BlockAllocator
+    participant B as KvBackend
+    participant M as PagedQwen2
+
+    E->>S: step()
+    S->>A: admit in FIFO order: reuse cached prefix blocks, allocate the rest
+    S->>A: one slot per running sequence, copying a shared tail block first
+    Note over S,A: Out of blocks? Preempt the newest sequence, to be recomputed later.
+    S-->>E: admitted (and how much came from cache), slots, copies, preempted
+    E->>B: copy_blocks(copy-on-write pairs)
+    E->>M: forward(the new tokens of every running sequence)
+    loop every layer
+        M->>B: write_kv_batch(K and V at their slots)
+        M->>B: paged_attention(queries, block tables)
+        B-->>M: attention output
+    end
+    M-->>E: logits for each sequence's last token
+    Note over E: sample greedily, append the token
+    E->>S: finish_sequence(id) at the token limit or a stop token
+```
+
+The crates and their main files:
+
 ```
 crates/
 ├── paged-kv-core/          device-agnostic memory management (zero dependencies)
@@ -72,6 +139,16 @@ crates/
 │   ├── src/model.rs        PagedQwen2: K/V written to blocks, read back by paged_attention
 │   ├── src/engine.rs       Engine: Scheduler-driven batching, greedy sampling, stop tokens
 │   └── examples/qwen.rs    Qwen2.5-0.5B-Instruct, checked against candle's Qwen2
+│
+├── paged-kv-serve/         OpenAI-compatible HTTP server with Prometheus metrics
+│   ├── src/worker.rs       the engine thread: continuous batching, cancellation
+│   ├── src/api.rs          /v1/completions, /v1/chat/completions, streaming
+│   └── src/metrics.rs      TTFT, inter-token latency, batch size, cache hits
+│
+├── paged-kv-py/            Python bindings (PyO3, maturin): import paged_kv
+│   ├── src/lib.rs          Engine and Scheduler classes; generation releases the GIL
+│   ├── tests/              pytest, including token parity with transformers on PyTorch
+│   └── examples/           compare_with_transformers.py for a real checkpoint
 │
 └── paged-kv-server/        dashboard backend: one simulation per WebSocket session
     ├── src/protocol.rs     wire types; TypeScript generated by ts-rs
@@ -146,7 +223,66 @@ Because hits share blocks instead of duplicating them, the same pool holds more 
 
 Everything except attention runs on the CPU in both rows, so the times reflect batching, not the GPU: candle's reference took 44 s for the same tokens, one prompt at a time. Running the whole model on the GPU is on the roadmap.
 
-CI checks the same equivalence without downloading anything. Tests load identical random weights into `PagedQwen2` and candle's Qwen2: logits agree to 1e-4 across mixed prefill and decode batches, and the engine generates the reference's exact tokens through prefix-cache hits and a preemption. The weights are scaled so that wrong K/V changes what gets generated, and writing K/V one slot off fails all three tests.
+CI checks the same equivalence without downloading anything. Tests load identical random weights into `PagedQwen2` and candle's Qwen2: logits agree to 1e-4 across mixed prefill and decode batches, and the engine generates the reference's exact tokens through prefix-cache hits and a preemption. The weights are scaled so that wrong K/V changes what gets generated, and writing K/V one slot off fails all three equivalence tests.
+
+## Python
+
+`crates/paged-kv-py` builds a `paged_kv` Python package with PyO3 and maturin:
+
+```python
+import paged_kv
+
+engine = paged_kv.Engine("Qwen2.5-0.5B-Instruct", stop_tokens=[151645, 151643])
+answers = engine.generate(prompts, max_new_tokens=64)   # prompts: lists of token ids
+print(engine.stats)   # prefill tokens computed and cached, preemptions, steps
+```
+
+`Engine` loads any Qwen2 checkpoint directory (`config.json` plus `.safetensors`) and runs a whole batch through the paged cache, releasing the GIL while it works; `device="cuda"` keeps the K/V cache on the GPU in builds with the `cuda` feature. `Scheduler` exposes the scheduler on its own, for trying batching and memory policies without a model. Type stubs ship with the package, and its [README](crates/paged-kv-py/README.md) has a full example with a tokenizer.
+
+CI checks it against Hugging Face `transformers` on PyTorch. A test builds a tiny Qwen2 with `transformers`, saves it, and requires `paged_kv` to generate exactly the tokens of plain greedy decoding in PyTorch, through prefix-cache hits and a preemption. On a real checkpoint, the last cell of the [Qwen notebook](notebooks/qwen_check.ipynb) runs the same comparison with Qwen2.5-0.5B-Instruct.
+
+## Serving
+
+`paged-kv-serve` serves a Qwen2 checkpoint over an OpenAI-compatible HTTP API, so existing clients work unchanged:
+
+```bash
+cargo run --release -p paged-kv-serve -- --model Qwen2.5-0.5B-Instruct --port 8000
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+stream = client.chat.completions.create(
+    model="Qwen2.5-0.5B-Instruct",
+    messages=[{"role": "user", "content": "What is a hash table?"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/completions` | Text or token-id prompts. `stream: true` sends server-sent events in OpenAI's chunk format. |
+| `POST /v1/chat/completions` | Renders the model's own Jinja chat template, as `transformers` does, then generates. Streams the same way. |
+| `GET /v1/models`, `GET /health` | For clients and load balancers. |
+| `GET /metrics` | Prometheus histograms for time to first token, inter-token latency, request duration, step duration and batch size; counters for prefix-cache hits, preemptions and request outcomes; gauges for running and waiting requests and KV cache use. |
+
+One thread owns the engine and runs a step whenever any request is live. A request that arrives mid-step joins the next one, which is continuous batching. When a client disconnects, its request is cancelled and its blocks are freed at once, queued or running. Past `--max-in-flight` the server answers 429.
+
+Only greedy decoding is implemented. A request that asks for anything else, such as a nonzero temperature, `top_p`, `n` above 1, or stop strings, gets a clear 400 rather than being silently ignored. As in the Qwen check, the model's matrix multiplications run on the CPU; with `--features cuda` and `--device cuda` the K/V cache and attention move to the GPU. `--dummy-weights` runs a checkpoint's architecture with random weights, which is enough to benchmark latency without downloading the weights.
+
+Nine integration tests drive the API in process and compare every answer with the engine run directly. They cover streaming, chat, concurrent requests sharing batches, cancellation on disconnect, the in-flight limit and rejected settings. The official OpenAI Python SDK (3.31) works against the server unchanged, checked by hand.
+
+## Benchmarks
+
+[docs/benchmarks.md](docs/benchmarks.md) load tests the server on a 2-CPU machine, with Qwen2.5-0.5B's architecture and random weights:
+
+- **Continuous batching:** throughput rises 4.3× from 1 concurrent client to 16 (3.1 to 13.3 output tokens/s). Each step reads the weights once for the whole batch.
+- **Prefix caching:** with a shared 256-token system prompt, median time to first token falls 5.7× (39.2 s to 6.8 s) and throughput nearly triples, as 85% of prompt tokens come from the cache.
+
+`bench/run_benchmark.sh` reproduces the whole report. CI runs a quick version on every pull request and fails if requests fail, batching stops, or prefix caching stops halving prompt computation.
 
 ## Status
 
@@ -156,7 +292,9 @@ CI checks the same equivalence without downloading anything. Tests load identica
 | `paged-kv-cuda` (kernels + FFI) | **6 tests passing on a Tesla T4.** The cache kernels match `CpuBackend` element for element, including a randomized test that runs 300 batched writes, block copies and zeroings and compares both entire pools. The attention kernel matches the CPU reference to rounding on contexts up to 500 tokens. [`notebooks/gpu_check.ipynb`](notebooks/gpu_check.ipynb) reruns them on a free Colab or Kaggle T4. CI has no GPU, so it type-checks the FFI layer with `--features cuda` and compiles `kernels.cu` with NVRTC, checking that every kernel the backend loads is exported. |
 | `paged-kv-server` (dashboard backend) | **20 tests passing.** Unit tests on the simulation and wire format, including a 2,000-tick randomized run that checks scheduler invariants every tick, plus integration tests over a real WebSocket for the protocol, session isolation, the session cap and static serving. |
 | `web/` (dashboard) | **39 tests passing.** Reducer, connection hook (against a fake WebSocket) and component tests. Type-checked in strict mode and linted with type-aware rules in CI. |
-| `paged-kv-model` (Qwen2 through the cache) | **3 tests passing, and verified with Qwen2.5-0.5B on a Colab T4.** Token-identical to candle's Qwen2 with the cache in host memory and on the GPU; see [A real model](#a-real-model). |
+| `paged-kv-model` (Qwen2 through the cache) | **4 tests passing, and verified with Qwen2.5-0.5B on a Colab T4.** Token-identical to candle's Qwen2 with the cache in host memory and on the GPU; see [A real model](#a-real-model). |
+| `paged-kv-py` (Python bindings) | **6 tests passing**, run in CI with PyTorch installed. The engine generates the same tokens as `transformers` on a tiny Qwen2, including prefix-cache hits, preemption and stop tokens; see [Python](#python). |
+| `paged-kv-serve` (HTTP server) | **9 tests passing.** OpenAI-compatible completions and chat with streaming, checked against the engine run directly, plus cancellation, batching and limits; see [Serving](#serving). |
 | `paged_attention` (attention over the cache) | **Implemented on CPU and CUDA, verified on a Tesla T4.** One call covers decode and prefill, including prefill after a prefix-cache hit: each sequence's last `num_queries` tokens attend causally to its whole context through the block table, with grouped-query heads. The CUDA kernel favours clarity over speed (one thread block per query and head, scores in a scratch buffer); a tiled kernel with online softmax is future work. |
 
 ## Running it
@@ -172,6 +310,16 @@ cargo run --release -p paged-kv-core --example prefix_caching
 # Qwen2.5-0.5B-Instruct through the cache; the directory holds config.json,
 # tokenizer.json and model.safetensors. Add --features cuda to keep K/V on the GPU.
 cargo run --release -p paged-kv-model --example qwen -- <model-dir>
+
+# load test the server and write charts and tables (QUICK=1: a tiny model, seconds)
+bench/run_benchmark.sh
+
+# OpenAI-compatible server; --dummy-weights needs only config.json and tokenizer.json
+cargo run --release -p paged-kv-serve -- --model <model-dir> --port 8000
+
+# Python bindings, tested against transformers on PyTorch
+pip install ./crates/paged-kv-py torch transformers pytest
+pytest crates/paged-kv-py/tests
 
 # the dashboard, locally
 (cd web && npm ci && npm run build)

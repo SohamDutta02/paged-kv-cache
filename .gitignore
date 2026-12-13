@@ -5,3 +5,11 @@
 *.ptx
 *.cubin
 *.fatbin
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+
+# Benchmark output
+bench/results/
